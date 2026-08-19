@@ -38,10 +38,24 @@ function shuffle(items) {
   return result;
 }
 
+function uniqueByTheme(items) {
+  const seen = new Set();
+  return items.filter((question) => {
+    if (seen.has(question.theme_id)) return false;
+    seen.add(question.theme_id);
+    return true;
+  });
+}
+
 function buildMock(candidates, count) {
-  const target = { 1: Math.round(count * .3), 2: Math.round(count * .5) };
-  target[3] = Math.max(0, count - target[1] - target[2]);
-  return shuffle([1, 2, 3].flatMap((section) => shuffle(candidates.filter((question) => question.section === section)).slice(0, target[section])));
+  const uniqueCandidates = uniqueByTheme(shuffle(candidates));
+  const actualCount = Math.min(count, uniqueCandidates.length);
+  const target = { 1: Math.round(actualCount * .3), 2: Math.round(actualCount * .5) };
+  target[3] = Math.max(0, actualCount - target[1] - target[2]);
+  const picked = [1, 2, 3].flatMap((section) => uniqueCandidates.filter((question) => question.section === section).slice(0, target[section]));
+  const pickedIds = new Set(picked.map((question) => question.id));
+  const remaining = uniqueCandidates.filter((question) => !pickedIds.has(question.id));
+  return shuffle([...picked, ...remaining.slice(0, actualCount - picked.length)]);
 }
 
 function setView(view) {
@@ -90,7 +104,12 @@ function renderOverview() {
 }
 
 function renderPracticeSetup() {
-  const settings = store.settings;
+  let settings = store.settings;
+  const countOptions = [5, 10, 20, 30, 50, 100, 200, 389];
+  if (!countOptions.includes(Number(settings.count))) {
+    settings = { ...settings, count: "389" };
+    store.settings = settings;
+  }
   const wrongCount = store.wrongIds.length;
   app.innerHTML = `
     <section class="stack">
@@ -103,7 +122,7 @@ function renderPracticeSetup() {
             <option value="wrong" ${settings.mode === "wrong" ? "selected" : ""} ${wrongCount ? "" : "disabled"}>間違えた問題（${wrongCount}問）</option>
             <option value="mock" ${settings.mode === "mock" ? "selected" : ""}>過去問型ランダム（30/50/20）</option>
           </select></div>
-          <div class="field"><label for="count">演習数</label><select id="count">${[5,10,20,30,50,100,200,600].map((value) => `<option value="${value}" ${settings.count === String(value) ? "selected" : ""}>${value}問</option>`).join("")}</select></div>
+          <div class="field"><label for="count">演習数</label><select id="count">${countOptions.map((value) => `<option value="${value}" ${settings.count === String(value) ? "selected" : ""}>${value === 389 ? "全テーマ（最大389問）" : `${value}問`}</option>`).join("")}</select></div>
           <div class="field"><label for="section">大問</label><select id="section" ${settings.mode === "mock" ? "disabled" : ""}>
             <option value="all" ${settings.section === "all" ? "selected" : ""}>すべて</option>
             <option value="1" ${settings.section === "1" ? "selected" : ""}>問1・穴埋め</option>
@@ -115,6 +134,7 @@ function renderPracticeSetup() {
         <section class="stack-sm">
           <h2>${escapeHtml(MODE_NAMES[settings.mode])}</h2>
           <p class="lead">${settings.mode === "frequency" ? "出題回数が多いテーマから順に演習します。" : settings.mode === "random" ? "指定した大問から重複なしで無作為に選びます。" : settings.mode === "wrong" ? "過去に誤答した問題だけを復習します。" : "過去問の構成比率（問1:30%、問2:50%、問3:20%）に近づけて出題します。"}</p>
+          <div class="callout"><strong>重複なしで出題</strong>同じ・類似テーマ（同一theme_id）は、1回の演習に1問だけ出題します。指定数が該当範囲のテーマ数を超える場合は、出題可能な全テーマを出題します。</div>
           <div class="callout"><strong>採点について</strong>選択問題は正答記号で自動採点します。穴埋めは正答表記との一致で採点し、スラッシュや「or」で示された別名も受け付けます。</div>
         </section>
       </div>
@@ -129,10 +149,12 @@ function startSession(overrideMode) {
   let candidates = questions.filter((question) => section === "all" || String(question.section) === section);
   if (mode === "wrong") candidates = store.wrongIds.map((id) => questionById.get(id)).filter(Boolean);
   let selected;
-  if (mode === "frequency") selected = [...candidates].sort((a, b) => a.frequency_rank - b.frequency_rank || a.id.localeCompare(b.id)).slice(0, count);
+  if (mode === "frequency") selected = uniqueByTheme([...candidates].sort((a, b) => a.frequency_rank - b.frequency_rank || a.id.localeCompare(b.id))).slice(0, count);
   else if (mode === "mock") selected = buildMock(questions, count);
-  else selected = shuffle(candidates).slice(0, count);
+  else selected = uniqueByTheme(shuffle(candidates)).slice(0, count);
   if (!selected.length) return;
+  if (new Set(selected.map((question) => question.theme_id)).size !== selected.length) throw new Error("演習セッションに重複テーマが含まれています。");
+  app.dataset.sessionThemeIds = selected.map((question) => question.theme_id).join(",");
   session = { mode, ids: selected.map((question) => question.id), index: 0, answers: {}, submitted: false, result: null, results: {} };
   activeView = "practice";
   render();
@@ -148,7 +170,7 @@ function renderPractice() {
   const resultHtml = session.submitted ? `<div class="callout ${session.result ? "success" : "danger"}" aria-live="polite"><strong>${session.result ? "正解" : "不正解"}</strong><div class="answer-reveal">正答: ${question.answer_labels.length ? `${escapeHtml(question.answer_labels.join(", "))} — ` : ""}${escapeHtml(question.answer_text)}${question.answer_note ? `<br>${escapeHtml(question.answer_note)}` : ""}</div></div>` : "";
   app.innerHTML = `
     <section class="stack">
-      <div class="practice-head"><strong>${session.index + 1} / ${session.ids.length}</strong><span class="pill accent">${question.id}</span><span class="pill">${SECTION_NAMES[question.section]}</span><span class="pill">頻度 ${question.frequency}回</span><span class="row-end pill">PDF ${question.exam_id}・p.${question.page}</span></div>
+      <div class="practice-head"><strong>${session.index + 1} / ${session.ids.length}</strong><span class="pill accent">${question.id}</span><span class="pill">${SECTION_NAMES[question.section]}</span><span class="pill">頻度 ${question.frequency}回</span><span class="pill">テーマ重複なし</span><span class="row-end pill">PDF ${question.exam_id}・p.${question.page}</span></div>
       <div class="progress-track" aria-label="演習進捗"><span style="width:${progress}%"></span></div>
       <article class="panel question-card stack">
         <p class="question-stem">${escapeHtml(question.stem)}</p>
@@ -279,7 +301,7 @@ app.addEventListener("click", (event) => {
   if (action === "submit-answer") submitAnswer();
   if (action === "next-question") { session.index += 1; session.submitted = false; session.result = null; render(); }
   if (action === "master-question") { store.wrongIds = store.wrongIds.filter((id) => id !== session.ids[session.index]); render(); }
-  if (action === "quit-session") { session = null; renderPracticeSetup(); }
+  if (action === "quit-session") { session = null; delete app.dataset.sessionThemeIds; renderPracticeSetup(); }
   if (action === "start-wrong") startSession("wrong");
   if (action === "page-prev") { listPage = Math.max(0, listPage - 1); renderQuestions(questionFilters()); }
   if (action === "page-next") { listPage += 1; renderQuestions(questionFilters()); }
